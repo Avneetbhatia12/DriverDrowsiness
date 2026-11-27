@@ -20,10 +20,9 @@ ALARM_PATH = ASSETS_DIR / "alarm.wav"
 
 @dataclass(frozen=True)
 class Settings:
-    # ---------------- Camera ----------------
-    camera_index: int = 0
-    frame_width: int = 640
-    frame_height: int = 480
+    # ---------------- Video ----------------
+    # The webcam is captured in the visitor's browser (WebRTC); frames wider
+    # than 640 px are downscaled before analysis (utils/stream_processor.py).
     mirror_view: bool = True
 
     # ---------------- Face landmarker ----------------
@@ -64,7 +63,7 @@ class Settings:
     # ---------------- Risk / alarm ----------------
     high_risk_hold_s: float = 2.0
     moderate_risk_hold_s: float = 1.5
-    sound_enabled: bool = True
+    sound_enabled: bool = True         # alarm plays in the visitor's browser
     show_landmarks: bool = True
 
     def to_dict(self) -> dict:

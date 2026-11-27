@@ -1,7 +1,7 @@
 # DRIVEGUARD — Real-Time Driver Drowsiness Monitoring System
 
-A real-time webcam dashboard that monitors a driver's face and estimates drowsiness from
-three signals:
+A real-time web dashboard that watches a driver's face through **their own webcam, in
+the browser**, and estimates drowsiness from three signals:
 
 | Signal | Method | Shown as |
 |---|---|---|
@@ -9,123 +9,207 @@ three signals:
 | Yawning | Mouth Aspect Ratio (MAR) from inner-lip landmarks, sustained-opening rule | DETECTED / NOT DETECTED + yawn count |
 | Head nodding | Head pose from `cv2.solvePnP` (6 landmarks) → pitch vs. calibrated neutral | NORMAL / NODDING |
 
-The three indicators are combined by a rule-based engine into **LOW / MODERATE / HIGH**
-risk. An audible alarm loops while risk is HIGH and stops when you return to a safe state.
+A rule-based engine combines the three indicators into **LOW / MODERATE / HIGH** risk.
+While risk is HIGH, an alarm sound loops **in the visitor's browser**.
 
 No model training and no datasets. Landmarks come from MediaPipe's pre-trained Face
-Landmarker (478 points); everything else is geometry and timing rules.
+Landmarker (`assets/face_landmarker.task`); everything else is geometry and timing rules.
 
 ---
 
-## Quick start (Windows, macOS, Linux)
+## How it works
 
-Requires **Python 3.9 – 3.12** (MediaPipe does not support newer Python versions yet).
+```
+Visitor's browser                                  Streamlit server
+─────────────────                                  ────────────────
+webcam ──getUserMedia──► WebRTC (streamlit-webrtc) ──► video_frame_callback (worker thread)
+                                                       │  MediaPipe landmarks → EAR / MAR / pitch
+                                                       │  → risk logic → annotated frame
+annotated video ◄──────────── WebRTC ◄─────────────────┘
+dashboard cards ◄── st.fragment refresh (0.3 s) ◄── lock-protected snapshot
+alarm.wav (plays locally) ◄── hidden marker while risk is HIGH
+```
+
+- The server **never opens a camera**. The browser captures the webcam and streams it over
+  WebRTC. Each frame is analysed and the annotated frame is streamed back.
+- The video callback never calls Streamlit. It updates shared state under a
+  `threading.Lock`. Small dashboard fragments read a snapshot every 0.3 s while a stream is
+  active, so there are no full-page reruns and no busy waiting.
+- Each visitor session gets one MediaPipe detector, reused for every frame.
+- Video frames are processed in memory and never stored.
+
+---
+
+## Run locally
+
+Requires **Python 3.9 – 3.12** (MediaPipe has no wheels for newer Pythons). 3.12 is recommended.
 
 ```bash
 cd driver-drowsiness-detection
 
-# 1. Create and activate a virtual environment
-python -m venv .venv                 # Windows with several Pythons: py -3.12 -m venv .venv
-.venv\Scripts\activate               # Windows
-# source .venv/bin/activate          # macOS / Linux
+python -m venv .venv          # Windows with several Pythons: py -3.12 -m venv .venv
+.venv\Scripts\activate        # Windows
+# source .venv/bin/activate   # macOS / Linux
 
-# 2. Install dependencies
 pip install -r requirements.txt
-
-# 3. Launch the dashboard (opens http://localhost:8501 in your browser)
-streamlit run app.py
+streamlit run app.py          # opens http://localhost:8501
 ```
 
-Then:
+Browsers only allow camera access on **HTTPS or `localhost`**, so open the `localhost` URL,
+not the "Network URL", when testing on your own machine.
 
-1. Click **▶ Start Camera**. The webcam turns on within 1–3 seconds.
-2. Sit facing the camera, look ahead with your eyes open for about 2 seconds
-   while DriveGuard calibrates (it learns your open-eye EAR and neutral head pitch).
-3. Monitoring is now live. To try it out: close your eyes for over 2 s, yawn, or let your
-   head drop forward.
-4. Click **■ Stop Camera** to stop. The webcam is released right away.
+### Test webcam access
 
-> **On this machine** a ready-to-use environment was already created at `.venv`
-> (Python 3.12), so you can run `.venv\Scripts\streamlit run app.py` directly.
+1. Click **▶ Start Camera** (inside the video panel). The browser asks for camera permission;
+   click **Allow**.
+2. The header changes to **SYSTEM: MONITORING ACTIVE** and the annotated video appears. The
+   status line under the video shows FPS, the processing time per frame, and "Face locked".
+3. Look ahead with your eyes open for about 2 seconds while it calibrates.
+4. In the sidebar, click **🔈 Enable sound** once. You should hear a short test beep.
+   Browsers block sound until you interact with the page.
+5. Close your eyes for more than 2 s. Risk goes to **HIGH**, the alarm plays, and it stops
+   about 2 s after you open your eyes. Yawning and letting your head drop also register.
+6. Click **■ Stop Camera**. The header returns to **STANDBY** and processing stops.
 
-The face model `assets/face_landmarker.task` (3.7 MB, official MediaPipe file) is already
-in the project. If it is ever deleted, it is downloaded automatically on first start.
-`assets/alarm.wav` is regenerated automatically if it is missing.
+### Run the tests
+
+```bash
+python tests/test_logic.py              # detection timing rules (blink vs closure, talk vs yawn, nods, risk)
+python tests/test_stream_processor.py   # WebRTC frame callback, thread safety, stream end
+```
+
+---
+
+## Push to GitHub
+
+`.gitignore` already keeps `.venv/`, `__pycache__/`, logs and `.streamlit/secrets.toml` out
+of the repository. `assets/face_landmarker.task` and `assets/alarm.wav` **are** committed,
+because the app needs them.
+
+```bash
+git add -A
+git status                      # check: no .venv, no secrets.toml
+git commit -m "Deploy-ready WebRTC version"
+git branch -M main
+git remote add origin https://github.com/<your-user>/<your-repo>.git   # first time only
+git push -u origin main
+```
+
+---
+
+## Deploy on Streamlit Community Cloud
+
+1. Push the repository to GitHub (see above).
+2. Go to <https://share.streamlit.io>, sign in with GitHub, and click **Create app** →
+   **Deploy a public app from GitHub**.
+3. Select your repository and branch `main`.
+4. Set **Main file path** to `app.py`. If the project is in a subfolder of the repo, use
+   `driver-drowsiness-detection/app.py`.
+5. Open **Advanced settings** → **Python version** → choose **3.12**.
+6. Optional: paste TURN credentials into **Secrets** (see the next section).
+7. Click **Deploy**. The first build takes a few minutes. `requirements.txt` installs the
+   Python packages, and `packages.txt` installs the `libgl1` / `libglib2.0-0` system
+   libraries that OpenCV needs on Linux.
+8. Open the `https://<your-app>.streamlit.app` URL and test as described above. Streamlit
+   Cloud serves over HTTPS, so browsers allow camera access.
+
+Files Streamlit Cloud uses:
+
+| File | Purpose |
+|---|---|
+| `requirements.txt` | Python dependencies (Streamlit, streamlit-webrtc, MediaPipe, OpenCV, NumPy, PyAV) |
+| `packages.txt` | Debian system libraries needed by OpenCV |
+| `.streamlit/config.toml` | Dark theme |
+| `assets/face_landmarker.task` | Pre-trained MediaPipe face model, loaded by relative path |
+
+---
+
+## STUN / TURN configuration
+
+WebRTC needs to find a network path between the visitor's browser and the server.
+
+- **STUN (default, already configured):** `stun:stun.l.google.com:19302`. This is enough on
+  most home and office networks.
+- **TURN (only if needed):** behind strict firewalls or NATs (corporate, university, some
+  mobile networks), a direct path is impossible. The app then stays on *Connecting* and
+  after about 20 s shows **Connection failed**. A TURN server relays the video in that case.
+
+To add TURN, get credentials from a TURN provider (for example Twilio Network Traversal,
+Cloudflare Calls TURN, Metered, or your own coturn server). Then add them as secrets. Never
+commit them.
+
+- **On Streamlit Cloud:** App → **Settings** → **Secrets**.
+- **Locally:** create `.streamlit/secrets.toml` (git-ignored). See
+  [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example).
+
+```toml
+[[ice_servers]]
+urls = ["turn:YOUR_TURN_HOST:3478", "turns:YOUR_TURN_HOST:443?transport=tcp"]
+username = "YOUR_USERNAME"
+credential = "YOUR_PASSWORD"
+```
+
+You can add several `[[ice_servers]]` blocks. The sidebar footer shows whether a TURN relay
+is configured.
 
 ---
 
 ## Dashboard
 
-- **Header:** DRIVEGUARD branding and a live system status pill (Standby / Initialising /
-  Monitoring Active / Camera Error).
-- **Live camera feed:** the real annotated webcam stream, showing the face box (coloured
-  by risk), landmarks, eye contours (green open / red closed), lip contours (yellow when
-  open, red while yawning), a nose-direction line for head pose, and live EAR, MAR, pitch
-  and FPS readouts. Below it is a status line with FPS, camera backend, face lock and alarm state.
+- **Header:** DRIVEGUARD branding and a live status pill: Standby, Connecting camera,
+  Monitoring active, Video stream lost, Connection failed, or Model error.
+- **Live camera feed:** the annotated stream from your webcam. It shows the face box
+  (coloured by risk), landmarks, eye contours (green when open, red when closed), lip
+  contours (yellow when open, red during a yawn), and a head-direction line. A HUD overlay
+  shows EAR, MAR, pitch and FPS. The Start/Stop Camera buttons and camera selector are
+  below the video.
 - **Detection metrics:** Eye Status, Eye Closure Duration, Yawning Status, Total Yawns,
-  Head Position, and Drowsiness Risk (with a gauge and active-indicator chips).
-- **Alerts:** colour-coded messages: *All systems normal*, *Prolonged eye closure
-  detected*, *Yawning detected*, *Head nodding detected*, *HIGH DROWSINESS RISK: PLEASE
-  TAKE A BREAK!*, *No Face Detected*.
-- **Session stats:** session time, number of alarms, blinks, peak risk.
-- **Event history:** a table of the latest events (timestamp, event type, detection status,
-  risk level). The sidebar can export the full log to CSV.
-- **Sidebar:** sound on/off, landmark overlay, mirror view, low-light enhancement,
-  auto-calibration, live-tunable thresholds, and a **Test alarm** button.
+  Head Position, and Drowsiness Risk. The risk card has a gauge and active-indicator chips.
+- **Alerts:** colour-coded messages, for example *All systems normal*, *Prolonged eye
+  closure detected*, *Yawning detected*, *Head nodding detected*, *HIGH DROWSINESS RISK:
+  PLEASE TAKE A BREAK!*, and *No Face Detected*.
+- **Session stats:** session time, number of alarms, blinks, and peak risk.
+- **Event history:** the latest events (timestamp in UTC, event type, detection status,
+  risk level). You can export the log as CSV from the sidebar.
+- **Sidebar:** alarm on/off with the **Enable sound** button, overlay options, auto-
+  calibration, and live-tunable thresholds.
 
 ---
 
 ## Detection logic
 
-All thresholds live in [config.py](config.py) and most can also be changed live in the sidebar.
+All thresholds live in [config.py](config.py). Most can also be changed live in the sidebar.
 
-**Eyes:** EAR = (|p2−p6| + |p3−p5|) / (2·|p1−p4|), averaged over both eyes and lightly smoothed.
+**Eyes**
+- EAR = (|p2−p6| + |p3−p5|) / (2·|p1−p4|), averaged over both eyes.
 - The closed threshold is personal: 72% of your calibrated open-eye EAR, clamped to
-  0.13–0.30. Turn auto-calibration off to use a fixed threshold (default 0.21).
-- A closure under **1.0 s** counts as a normal blink and is never treated as drowsiness.
-- A closure of **≥ 1.0 s** is a *prolonged closure* indicator (MODERATE).
-- A closure of **≥ 2.0 s** escalates to **HIGH** on its own.
+  0.13–0.30. With auto-calibration off, a fixed 0.21 is used.
+- A closure under **1.0 s** counts as a blink. **≥ 1.0 s** is a *prolonged closure* indicator.
+  **≥ 2.0 s** escalates to **HIGH** on its own.
 
-**Yawning:** MAR = mean of three inner-lip vertical gaps / mouth width.
-- A yawn needs MAR **> 0.55** held for **≥ 1.2 s**. Talking and short openings are ignored.
-- Hysteresis (it ends below 80% of the threshold) makes sure each yawn is counted once.
-- 3 or more yawns within 2 minutes count as *frequent yawning*, which is an indicator on its own.
+**Yawning**
+- MAR = mean of three inner-lip vertical gaps / mouth width.
+- A yawn needs MAR **> 0.55** held for **≥ 1.2 s**, so talking and short openings are ignored.
+- Each yawn is counted once. **3 yawns within 2 minutes** counts as *frequent yawning*,
+  which is an indicator on its own.
 
-**Head nodding:** `solvePnP` against a generic 3D face gives pitch. The pitch is compared
-with your calibrated neutral, which also slowly follows gradual posture drift.
-- *Sustained:* head **≥ 15°** below neutral for **≥ 1.2 s**.
-- *Repeated:* 3 distinct downward dips within 8 s.
-- Quick glances down and small natural movements are ignored.
-- If a deep nod makes the face drop out of view, the head-down timer keeps running.
+**Head nodding**
+- `solvePnP` gives the head pitch, which is compared with your calibrated neutral pitch.
+  The neutral pitch slowly follows gradual posture drift.
+- *Sustained:* the head **≥ 15°** below neutral for **≥ 1.2 s**.
+- *Repeated:* 3 distinct dips within 8 s.
+- Quick glances down are ignored.
 
-**Risk fusion**
-- **HIGH:** 2 or more indicators at once, or eye closure ≥ 2.0 s.
+**Risk**
+- **HIGH:** 2 or more indicators at once, or an eye closure of ≥ 2.0 s.
 - **MODERATE:** 1 indicator.
 - **LOW:** no indicators.
+- Levels are held briefly after their cause clears (HIGH 2 s, MODERATE 1.5 s), so nothing
+  flickers.
 
-Each level is held briefly after its cause clears (HIGH for 2 s, MODERATE for 1.5 s), so
-the display and the alarm don't flicker.
-
-**Alarm:** starts once when risk enters HIGH and loops (it is not re-triggered every frame).
-It stops as soon as risk leaves HIGH, or when sound is switched off. It uses pygame, with
-Windows `winsound` as a fallback.
-
----
-
-## Robustness
-
-- **Camera:** tries several backends (DirectShow → MSMF on Windows, AVFoundation on macOS,
-  V4L2 on Linux). Permission or busy-camera errors show up as a clear message in the video panel.
-- **Disconnects:** if the camera stops delivering frames, DriveGuard tries to reconnect 3
-  times, then stops cleanly with an error instead of crashing.
-- **Threading:** a background thread owns the camera, so changing a setting never reopens
-  the webcam.
-- **Cleanup:** the camera is always released on Stop, on errors, on app exit, and after
-  15 s if the browser tab is closed. Refreshing the page hands the camera to the new session.
-- **Multiple faces:** the largest face (the driver) is tracked. The video and status line
-  show "N faces – tracking primary only".
-- **Low light:** CLAHE contrast enhancement is applied automatically to dark frames before
-  landmark detection.
+**Alarm:** it starts once when risk enters HIGH and loops (it isn't re-triggered every frame),
+and it stops when risk leaves HIGH or sound is switched off. It plays through the browser's
+audio element, so the sound comes out of the visitor's device.
 
 ---
 
@@ -133,40 +217,56 @@ Windows `winsound` as a fallback.
 
 ```
 driver-drowsiness-detection/
-├── app.py                     # Streamlit dashboard (UI + live render loop)
-├── config.py                  # All thresholds / defaults
+├── app.py                      # Streamlit dashboard + webrtc_streamer + live fragments
+├── config.py                   # all thresholds / defaults
 ├── detection/
-│   ├── face_landmarks.py      # MediaPipe Face Landmarker (Tasks API) wrapper
-│   ├── eye_detection.py       # EAR + closure timing
-│   ├── yawn_detection.py      # MAR + sustained-yawn events
-│   ├── head_pose.py           # solvePnP head pose + nodding detection
-│   ├── drowsiness_logic.py    # rule-based risk fusion + alert messages
-│   └── analyzer.py            # per-frame pipeline, calibration, events, overlay
+│   ├── face_landmarks.py       # MediaPipe Face Landmarker (Tasks API) wrapper
+│   ├── eye_detection.py        # EAR + closure timing
+│   ├── yawn_detection.py       # MAR + sustained-yawn events
+│   ├── head_pose.py            # solvePnP head pose + nodding detection
+│   ├── drowsiness_logic.py     # rule-based risk fusion + alert messages
+│   └── analyzer.py             # per-frame pipeline, calibration, events, overlay
 ├── utils/
-│   ├── camera.py              # webcam access, backend fallback, safe release
-│   ├── alerts.py              # alarm player, alarm.wav generator, event log
-│   └── monitor.py             # background monitoring engine (thread)
+│   ├── stream_processor.py     # WebRTC frame callback ↔ dashboard (thread-safe)
+│   ├── webrtc_config.py        # STUN default + TURN from secrets
+│   └── alerts.py               # browser alarm widget, alarm.wav, event log
 ├── assets/
-│   ├── face_landmarker.task   # pre-trained MediaPipe landmark model
-│   └── alarm.wav              # generated two-tone alarm
-├── tests/test_logic.py        # timeline simulations of the detection rules
-├── .streamlit/config.toml     # dark theme
-└── requirements.txt
+│   ├── face_landmarker.task    # pre-trained MediaPipe model (required)
+│   └── alarm.wav               # alarm sound
+├── tests/
+│   ├── test_logic.py
+│   └── test_stream_processor.py
+├── .streamlit/config.toml      # dark theme
+├── .streamlit/secrets.toml.example
+├── requirements.txt
+└── packages.txt                # system libs for Streamlit Cloud
 ```
-
-Run the logic tests with `python tests/test_logic.py`.
 
 ---
 
 ## Troubleshooting
 
+**Camera**
+
 | Problem | Fix |
 |---|---|
-| "Unable to access camera" | Close other apps using the webcam. On Windows, go to Settings → Privacy & security → Camera and turn on *Let desktop apps access your camera*. To use a different webcam, change `camera_index` in [config.py](config.py) (0 = default). |
-| `pip install mediapipe` fails | Your Python is too new. Use Python 3.12 (`py -3.12 -m venv .venv`). |
-| No sound | Click **Test alarm** in the sidebar and check the system volume. The sidebar shows the audio backend in use. The sound plays on the computer running `streamlit`. |
-| Eyes flagged closed while open | Click **⟳ Recalibrate** while looking ahead with your eyes open, or lower the manual EAR threshold. |
-| Nodding triggers too easily | Raise the *Downward pitch threshold* or the *Sustained head-down time* in the sidebar. |
+| "Camera permission denied" | Click the camera or lock icon in the address bar, allow the camera, and reload the page. |
+| "No usable webcam" | Connect a webcam. If one is connected, close other apps or tabs using it (Zoom, Teams, …) and reload. |
+| "Camera API not available" | Open the page over HTTPS, or on `http://localhost`, not on a LAN IP over plain HTTP. |
+| Stays on *Connecting* → *Connection failed* | Your network blocks direct WebRTC traffic. Configure a TURN server (above), or try another network such as a phone hotspot. |
+| *Video stream lost* | The camera was unplugged or the network dropped. Press Stop Camera, then Start Camera. |
+| "No Face Detected" | Face the camera, improve the lighting, and stay roughly 40–80 cm away. |
+| No sound | Click **Enable sound** in the sidebar (you should hear a beep). Check the tab isn't muted and the site's sound permission is allowed. |
+| Eyes flagged closed while open | Click **⟳ Recalibrate** while looking ahead, or turn auto-calibration off and lower the EAR threshold. |
+
+**Deployment**
+
+| Problem | Fix |
+|---|---|
+| Build fails on `mediapipe` | Set the app's Python version to 3.12 (Advanced settings; to change it later, delete and redeploy the app). |
+| `ImportError: libGL.so.1` | Make sure `packages.txt` is in the same folder as `requirements.txt` and contains `libgl1` and `libglib2.0-0`. |
+| "Missing face landmark model" | Make sure `assets/face_landmarker.task` (~3.7 MB) was committed and pushed. |
+| Low FPS / high ms per frame | Free Streamlit Cloud has limited CPU. Fewer simultaneous visitors helps. Video is already limited to 640×480 at ≤ 20 fps. |
 
 > DriveGuard is a demonstration and driver-assistance aid, not a certified safety system.
 > Never rely on it instead of proper rest.

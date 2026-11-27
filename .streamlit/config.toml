@@ -10,6 +10,14 @@ font = "sans serif"
 runOnSave = false
 showEmailPrompt = false
 
+[runner]
+# Streamlit forces a full gc.collect() after every script/fragment rerun. The live
+# dashboard refreshes several times per second, and each forced collection holds
+# the GIL long enough to starve the WebRTC video thread (measured: 65% of GIL time,
+# detection 16 ms -> 85 ms, then the video freezes). Python's normal automatic GC
+# still runs, so memory is still reclaimed.
+postScriptGC = false
+
 [browser]
 gatherUsageStats = false
 

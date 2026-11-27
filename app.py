@@ -1,12 +1,17 @@
 """DRIVEGUARD - Real-Time Driver Drowsiness Monitoring dashboard.
 
 Run with:  streamlit run app.py
+
+The webcam is captured in the visitor's browser and streamed to the app over
+WebRTC (streamlit-webrtc); each frame is analysed server-side and the annotated
+frame is streamed back. Alarm audio plays in the visitor's browser.
 """
 from __future__ import annotations
 
 import csv
 import io
 import os
+import sys
 import time
 from html import escape
 
@@ -15,12 +20,24 @@ os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
+# The frame pipeline makes many short OpenCV/MediaPipe calls that release the GIL.
+# With the default 5 ms switch interval, every re-acquire can wait behind aiortc's
+# network/codec threads ("convoy effect"): measured 15 ms -> 550 ms per frame.
+# A 0.2 ms interval restores ~15 ms/frame without slowing the other threads.
+sys.setswitchinterval(0.0002)
+
 import streamlit as st  # noqa: E402
 
-from config import DEFAULT_SETTINGS, Settings
-from detection.analyzer import FrameReport
-from detection.drowsiness_logic import HIGH, LOW, MODERATE
-from utils.monitor import ERROR, RUNNING, STARTING, STOPPED, MonitorEngine
+import streamlit.components.v1 as components  # noqa: E402
+from streamlit_webrtc import WebRtcMode, webrtc_streamer  # noqa: E402
+
+from config import DEFAULT_SETTINGS, Settings  # noqa: E402
+from detection.analyzer import FrameReport  # noqa: E402
+from detection.drowsiness_logic import HIGH, LOW, MODERATE  # noqa: E402
+from detection.face_landmarks import ensure_face_model  # noqa: E402
+from utils.alerts import ALARM_MARKER_CLASS, alarm_data_uri, browser_alarm_html  # noqa: E402
+from utils.stream_processor import Snapshot, StreamProcessor  # noqa: E402
+from utils.webrtc_config import get_rtc_configuration, has_turn_server  # noqa: E402
 
 st.set_page_config(page_title="DriveGuard | Drowsiness Monitor", page_icon="🛡️",
                    layout="wide", initial_sidebar_state="expanded")
@@ -133,20 +150,49 @@ def html(markup: str) -> str:
     return "".join(line.strip() for line in markup.splitlines())
 
 
-# ------------------------------------------------------------------ engine/session
-def get_engine() -> MonitorEngine:
-    if "engine" not in st.session_state:
-        st.session_state.engine = MonitorEngine(DEFAULT_SETTINGS)
-    return st.session_state.engine
+# ------------------------------------------------------------------ session setup
+def embed_html(markup: str, height: int) -> None:
+    """Same-origin HTML iframe (``st.iframe`` on new Streamlit, components.html before)."""
+    if hasattr(st, "iframe"):
+        st.iframe(markup, height=height)
+    else:
+        components.html(markup, height=height)
 
 
-engine = get_engine()
+@st.cache_resource(show_spinner="Preparing face landmark model...")
+def check_model() -> str | None:
+    """Verify (or download once) the MediaPipe model. Returns an error message or None."""
+    try:
+        ensure_face_model()
+        return None
+    except Exception as exc:
+        return f"Missing face landmark model: {exc}"
+
+
+def get_processor() -> tuple[StreamProcessor | None, str | None]:
+    """One processor (and MediaPipe detector) per visitor session, reused across frames."""
+    if "processor" in st.session_state:
+        return st.session_state.processor, None
+    try:
+        processor = StreamProcessor(DEFAULT_SETTINGS)
+    except Exception as exc:
+        return None, f"MediaPipe initialisation failed: {exc}"
+    st.session_state.processor = processor
+    return processor, None
+
+
+init_error = check_model()
+processor: StreamProcessor | None = None
+if init_error is None:
+    processor, init_error = get_processor()
 
 # ------------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.markdown("### ⚙️ Controls")
     sound = st.toggle("🔊 Audible alarm", value=True,
-                      help="Plays a looping alarm while risk is HIGH; stops when safe.")
+                      help="Loops an alarm in your browser while risk is HIGH; stops when safe.")
+    if sound:
+        embed_html(browser_alarm_html(alarm_data_uri()), height=78)
     show_lm = st.toggle("Show facial landmarks", value=True)
     mirror = st.toggle("Mirror video (selfie view)", value=True)
     low_light = st.toggle("Low-light enhancement", value=True,
@@ -176,21 +222,18 @@ with st.sidebar:
                             DEFAULT_SETTINGS.nod_repeat_count, 1)
 
     st.divider()
-    c1, c2 = st.columns(2)
-    if c1.button("🔔 Test alarm", width="stretch"):
-        if not engine.alarm.test():
-            st.toast(engine.alarm.error or "Alarm is currently playing", icon="⚠️")
-    if c2.button("🧹 Clear log", width="stretch"):
-        engine.events.clear()
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=["Timestamp", "Event", "Status", "Risk"])
-    writer.writeheader()
-    writer.writerows(reversed(engine.events.all()))
-    st.download_button("⬇️ Download event log (CSV)", buf.getvalue(),
-                       file_name="driveguard_events.csv", mime="text/csv", width="stretch")
-    st.caption(f"Audio backend: {engine.alarm.backend}")
-    if engine.alarm.error:
-        st.caption(f"⚠️ {engine.alarm.error}")
+    if processor is not None:
+        if st.button("🧹 Clear event log", width="stretch"):
+            processor.events.clear()
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=["Timestamp", "Event", "Status", "Risk"])
+        writer.writeheader()
+        writer.writerows(reversed(processor.events.all()))
+        st.download_button("⬇️ Download event log (CSV)", buf.getvalue(),
+                           file_name="driveguard_events.csv", mime="text/csv",
+                           width="stretch")
+    st.caption("Video is processed in real time and never stored. "
+               + ("TURN relay configured." if has_turn_server() else "Using STUN only."))
 
 settings: Settings = DEFAULT_SETTINGS.updated(
     sound_enabled=sound, show_landmarks=show_lm, mirror_view=mirror,
@@ -199,18 +242,42 @@ settings: Settings = DEFAULT_SETTINGS.updated(
     mar_threshold=mar_thr, yawn_min_duration_s=yawn_dur, yawn_frequent_count=yawn_freq,
     nod_pitch_threshold_deg=nod_deg, nod_sustained_s=nod_sus, nod_repeat_count=nod_rep,
 )
-engine.update_settings(settings)
+if processor is not None:
+    processor.update_settings(settings)
 
 
 # ------------------------------------------------------------------ render helpers
-def render_header() -> str:
-    status = engine.status if engine.running or engine.status == ERROR else STOPPED
+CONNECT_TIMEOUT_S = 20.0
+
+
+def connection_phase(ctx, snap: Snapshot | None) -> str:
+    """One of: error, live, stalled, connecting, failed, stopped."""
+    if init_error:
+        return "error"
+    playing = bool(ctx and ctx.state.playing)
+    signalling = bool(ctx and ctx.state.signalling)
+    if not (playing or signalling):
+        # The browser stopped the stream: never show the last frames as live.
+        st.session_state.pop("connect_since", None)
+        return "stopped"
+    if snap is not None and snap.live:
+        st.session_state.pop("connect_since", None)
+        return "live"
+    if playing and snap is not None and snap.stream_open:
+        return "stalled"
+    since = st.session_state.setdefault("connect_since", time.monotonic())
+    return "failed" if time.monotonic() - since > CONNECT_TIMEOUT_S else "connecting"
+
+
+def render_header(phase: str) -> str:
     label, dot = {
-        RUNNING: ("MONITORING ACTIVE", "ok"),
-        STARTING: ("INITIALISING CAMERA", "warn"),
-        ERROR: ("CAMERA ERROR", "danger"),
-        STOPPED: ("STANDBY", "idle"),
-    }[status]
+        "live": ("MONITORING ACTIVE", "ok"),
+        "connecting": ("CONNECTING CAMERA", "warn"),
+        "stalled": ("VIDEO STREAM LOST", "danger"),
+        "failed": ("CONNECTION FAILED", "danger"),
+        "error": ("MODEL ERROR", "danger"),
+        "stopped": ("STANDBY", "idle"),
+    }[phase]
     return html(f"""
     <div class="dg-header">
       <div class="dg-brand"><div class="dg-logo">🛡️</div>
@@ -230,8 +297,7 @@ def card(label: str, value: str, sub: str, state: str, bar: float | None = None,
             f'<div class="val">{value}</div><div class="sub">{sub}</div>{bar_html}</div>')
 
 
-def render_metrics(report: FrameReport | None, live: bool) -> str:
-    s = engine.settings
+def render_metrics(report: FrameReport | None, live: bool, s: Settings) -> str:
     na = "—"
     if not live or report is None:
         cards = [card("EYE STATUS", na, "Camera off", "idle"),
@@ -274,9 +340,8 @@ def render_metrics(report: FrameReport | None, live: bool) -> str:
                       bar_color="#facc15" if yawn.mouth_open else "#38bdf8")
     else:
         c_yawn = card("YAWNING STATUS", nf if not face else na, nf_sub, "idle")
-    count = report.total_yawns
     recent = yawn.recent_yawns if yawn else 0
-    c_count = card("TOTAL YAWNS", str(count),
+    c_count = card("TOTAL YAWNS", str(report.total_yawns),
                    f"{recent} in last {s.yawn_window_s / 60:.0f} min"
                    + (" · FREQUENT" if yawn and yawn.frequent else ""),
                    "warn" if yawn and yawn.frequent else ("ok" if face else "idle"))
@@ -315,15 +380,22 @@ def render_metrics(report: FrameReport | None, live: bool) -> str:
 
 
 ICONS = {"ok": "✅", "info": "ℹ️", "warning": "⚠️", "danger": "🚨"}
+PHASE_ALERTS = {
+    "error": ("danger", "Detection engine unavailable - see the video panel for details"),
+    "stopped": ("info", "Monitoring paused - press Start Camera and allow camera access"),
+    "connecting": ("info", "Connecting to your camera..."),
+    "stalled": ("danger", "Video stream lost - camera disconnected or connection dropped"),
+    "failed": ("danger", "WebRTC connection could not be established (see help below)"),
+}
 
 
-def render_alerts(report: FrameReport | None, live: bool) -> str:
-    if engine.status == ERROR and not engine.running:
-        items = [("danger", "Camera error - see the video panel for details")]
-    elif not live or report is None:
-        items = [("info", "Monitoring paused - press Start Camera")]
+def render_alerts(snap: Snapshot | None, phase: str) -> str:
+    if phase != "live" or snap is None or snap.report is None:
+        items = [PHASE_ALERTS[phase]]
     else:
-        items = report.assessment.alerts
+        items = list(snap.report.assessment.alerts)
+        if snap.error and snap.last_frame_age < 1.0:
+            items.append(("danger", snap.error))
     rows = "".join(f'<div class="alert {sev}">{ICONS.get(sev, "")} {escape(text)}</div>'
                    for sev, text in items[:5])
     return f'<div class="alerts">{rows}</div>'
@@ -335,46 +407,59 @@ def fmt_dur(seconds: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def render_stats(report: FrameReport | None, live: bool) -> str:
-    dur = time.monotonic() - engine.started_at if (live and engine.started_at) else 0
+def render_stats(snap: Snapshot | None, live: bool) -> str:
+    report = snap.report if snap else None
+    dur = time.monotonic() - snap.stream_started if (live and snap.stream_started) else 0
     blinks = report.total_blinks if report else 0
-    items = [("SESSION", fmt_dur(dur) if live else "--:--"), ("ALARMS", engine.alarm_count),
-             ("BLINKS", blinks), ("PEAK RISK", engine.peak_risk)]
+    items = [("SESSION", fmt_dur(dur) if live else "--:--"),
+             ("ALARMS", snap.alarm_count if snap else 0),
+             ("BLINKS", blinks), ("PEAK RISK", snap.peak_risk if snap else LOW)]
     return '<div class="stats">' + "".join(
         f'<div class="stat"><div class="k">{k}</div><div class="v">{v}</div></div>'
         for k, v in items) + "</div>"
 
 
-def render_status(report: FrameReport | None) -> str:
+def render_status(snap: Snapshot | None, phase: str, s: Settings) -> str:
     tags = []
-    if engine.status == STARTING:
-        tags.append('<span class="dot warn"></span> Opening camera...')
-    elif engine.running:
-        tags.append(f'<span class="dot ok"></span> <b>Processing live</b>')
-        tags.append(f"<b>{engine.fps:.1f}</b> FPS")
-        if engine.camera_backend:
-            tags.append(f"Camera #{engine.settings.camera_index} · {engine.camera_backend}")
-        if report is not None:
-            if not report.face_detected:
-                tags.append('<span class="dot warn"></span> <b>No Face Detected</b>')
-            elif report.face_count > 1:
-                tags.append(f'<span class="dot warn"></span> {report.face_count} faces · '
-                            '<b>tracking primary (largest) face only</b>')
-            else:
-                tags.append('<span class="dot ok"></span> Face locked')
-            if report.low_light:
-                tags.append("🌙 Low-light enhancement on")
-        tags.append("🔊 Alarm armed" if engine.settings.sound_enabled else "🔇 Sound off")
-        if engine.alarm.playing:
+    if phase == "live":
+        report = snap.report
+        tags.append('<span class="dot ok"></span> <b>Processing live</b>')
+        tags.append(f"<b>{snap.fps:.1f}</b> FPS · {snap.process_ms:.0f} ms/frame")
+        if snap.resolution:
+            tags.append(f"Browser camera · {snap.resolution[0]}×{snap.resolution[1]}")
+        if not report.face_detected:
+            tags.append('<span class="dot warn"></span> <b>No Face Detected</b>')
+        elif report.face_count > 1:
+            tags.append(f'<span class="dot warn"></span> {report.face_count} faces · '
+                        '<b>tracking primary (largest) face only</b>')
+        else:
+            tags.append('<span class="dot ok"></span> Face locked')
+        if report.low_light:
+            tags.append("🌙 Low-light enhancement on")
+        tags.append("🔊 Alarm armed" if s.sound_enabled else "🔇 Sound off")
+        if report.assessment.risk == HIGH and s.sound_enabled:
             tags.append('<span class="dot danger"></span> <b>ALARM SOUNDING</b>')
+    elif phase == "connecting":
+        tags.append('<span class="dot warn"></span> Waiting for camera permission / '
+                    'establishing WebRTC connection...')
+    elif phase == "stalled":
+        tags.append('<span class="dot danger"></span> <b>No frames received for '
+                    f'{snap.last_frame_age:.0f}s</b> - camera disconnected or network dropped. '
+                    'Press Stop Camera, then Start Camera.')
+    elif phase == "failed":
+        tags.append('<span class="dot danger"></span> <b>Connection failed.</b> Your network '
+                    'may block peer-to-peer video - a TURN server is required (see README).')
+    elif phase == "error":
+        tags.append('<span class="dot danger"></span> Detection engine unavailable')
     else:
-        tags.append('<span class="dot idle"></span> Camera stopped')
+        tags.append('<span class="dot idle"></span> Camera stopped - no video is being '
+                    'processed')
     return '<div class="status-line">' + "".join(
         f'<span class="tag">{t}</span>' for t in tags) + "</div>"
 
 
-def render_events() -> str:
-    events = engine.events.latest(12)
+def render_events(proc: StreamProcessor | None) -> str:
+    events = proc.events.latest(12) if proc else []
     if not events:
         return '<div class="empty">No events yet - events appear here as they are detected.</div>'
     rows = "".join(
@@ -386,83 +471,131 @@ def render_events() -> str:
             '</tbody></table>')
 
 
-def camera_off_panel() -> str:
-    if engine.status == ERROR and engine.error:
-        return html(f"""<div class="cam-off cam-err"><div class="big">📷</div>
-            <div class="t">Camera unavailable</div><div class="s">{escape(engine.error)}</div>
-            </div>""")
-    return html("""<div class="cam-off"><div class="big">📷</div>
-        <div class="t">Camera is off</div>
-        <div class="s">Press <b>Start Camera</b> to begin real-time monitoring.
-        Sit facing the camera and look ahead for ~2 seconds while DriveGuard calibrates.</div>
-        </div>""")
+def error_panel(message: str) -> str:
+    return html(f"""<div class="cam-off cam-err"><div class="big">⚠️</div>
+        <div class="t">Detection engine unavailable</div>
+        <div class="s">{escape(message)}</div></div>""")
 
 
 # ------------------------------------------------------------------------ layout
-header_ph = st.empty()
-header_ph.markdown(render_header(), unsafe_allow_html=True)
+TRANSLATIONS = {
+    "start": "▶ Start Camera",
+    "stop": "■ Stop Camera",
+    "select_device": "Select camera",
+    "media_api_not_available": "Camera API not available. Open this page over HTTPS "
+                               "(or on localhost) in a modern browser.",
+    "device_ask_permission": "Please allow camera access in your browser's permission prompt.",
+    "device_not_available": "No usable webcam: none is connected, or another app (Zoom, "
+                            "Teams, another tab) is using it. Fix that and reload the page.",
+    "device_access_denied": "Camera permission denied. Click the camera/lock icon in the "
+                            "address bar, allow camera access, then reload the page.",
+}
+MEDIA_CONSTRAINTS = {
+    "video": {"width": {"ideal": 640}, "height": {"ideal": 480},
+              "frameRate": {"ideal": 20, "max": 30}},
+    "audio": False,
+}
 
+header_slot = st.container()
 left, right = st.columns([1.5, 1], gap="large")
+ctx = None
 with left:
     st.markdown('<div class="sec">Live camera feed</div>', unsafe_allow_html=True)
-    b1, b2, b3, _ = st.columns([1, 1, 1, 1.4])
-    b1.button("▶ Start Camera", type="primary", width="stretch",
-              disabled=engine.running, on_click=engine.start)
-    b2.button("■ Stop Camera", width="stretch", disabled=not engine.running,
-              on_click=engine.stop)
-    b3.button("⟳ Recalibrate", width="stretch", disabled=not engine.running,
-              on_click=engine.recalibrate)
-    video_ph = st.empty()
-    status_ph = st.empty()
+    if processor is None:
+        st.markdown(error_panel(init_error or "Unknown error"), unsafe_allow_html=True)
+    else:
+        ctx = webrtc_streamer(
+            key="driveguard",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=get_rtc_configuration(),
+            media_stream_constraints=MEDIA_CONSTRAINTS,
+            video_frame_callback=processor.process_frame,
+            async_processing=True,
+            translations=TRANSLATIONS,
+            video_html_attrs={"autoPlay": True, "controls": False, "muted": True,
+                              "playsInline": True,
+                              "style": {"width": "100%", "borderRadius": "14px"}},
+        )
+        st.button("⟳ Recalibrate", on_click=processor.request_recalibration,
+                  disabled=not ctx.state.playing,
+                  help="Look straight ahead with eyes open for 2 s after clicking.")
+    status_slot = st.container()
+    with st.expander("Camera not starting? Troubleshooting"):
+        st.markdown(
+            "- **Allow camera access** when the browser asks. If you blocked it, click the "
+            "camera/lock icon in the address bar, allow the camera and reload.\n"
+            "- Close other apps that may be using the webcam (Zoom, Teams, other tabs).\n"
+            "- The page must be opened over **HTTPS** (Streamlit Cloud does this) or on "
+            "`localhost`.\n"
+            "- If it stays on *Connecting* or shows *Connection failed*, your network "
+            "blocks direct WebRTC traffic: the app owner must configure a **TURN server** "
+            "(see README). Trying another network (e.g. phone hotspot) also helps.")
 with right:
     st.markdown('<div class="sec">Detection metrics</div>', unsafe_allow_html=True)
-    metrics_ph = st.empty()
-    st.markdown('<div class="sec" style="margin-top:16px">Alerts</div>', unsafe_allow_html=True)
-    alerts_ph = st.empty()
-    stats_ph = st.empty()
+    right_slot = st.container()
 
 st.markdown('<div class="sec" style="margin-top:22px">Event history</div>',
             unsafe_allow_html=True)
-events_ph = st.empty()
+events_slot = st.container()
+
+# Reflect a stop that happened in the browser (STOP button / closed stream).
+if processor is not None and ctx is not None and not ctx.state.playing:
+    processor.mark_stream_ended("Camera stopped")
+
+active = bool(ctx and (ctx.state.playing or ctx.state.signalling))
+FAST = 0.3 if active else None    # metric cards; live refresh only while a stream is up
+MEDIUM = 0.5 if active else None  # header pill / status line
+SLOW = 1.0 if active else None    # event table
 
 
-def paint_panels(report: FrameReport | None, live: bool) -> None:
-    header_ph.markdown(render_header(), unsafe_allow_html=True)
-    metrics_ph.markdown(render_metrics(report, live), unsafe_allow_html=True)
-    alerts_ph.markdown(render_alerts(report, live), unsafe_allow_html=True)
-    stats_ph.markdown(render_stats(report, live), unsafe_allow_html=True)
-    status_ph.markdown(render_status(report), unsafe_allow_html=True)
+def current_snapshot() -> Snapshot | None:
+    return processor.snapshot() if processor is not None else None
 
 
-if engine.running:
-    # Live loop: pull the newest processed frame + report from the worker thread.
-    last_frame_id, last_panel_t, last_events_v = -1, 0.0, -1
-    showing_placeholder = False
-    while engine.running:
-        engine.heartbeat()
-        frame, report, fid = engine.snapshot()
-        if frame is not None and fid != last_frame_id:
-            video_ph.image(frame, channels="RGB", width="stretch", output_format="JPEG")
-            last_frame_id = fid
-            showing_placeholder = False
-        elif frame is None and not showing_placeholder:
-            video_ph.markdown(html("""<div class="cam-off"><div class="big">⏳</div>
-                <div class="t">Starting camera...</div>
-                <div class="s">Loading the face landmark model and opening the webcam.</div>
-                </div>"""), unsafe_allow_html=True)
-            showing_placeholder = True
-        now = time.monotonic()
-        if now - last_panel_t >= 0.12:
-            paint_panels(report, live=report is not None)
-            last_panel_t = now
-        if engine.events.version != last_events_v:
-            events_ph.markdown(render_events(), unsafe_allow_html=True)
-            last_events_v = engine.events.version
-        time.sleep(0.025)
-    # Worker stopped on its own (error / disconnect): redraw in the stopped state.
-    st.rerun()
-else:
-    _, last_report, _ = engine.snapshot()
-    video_ph.markdown(camera_off_panel(), unsafe_allow_html=True)
-    paint_panels(last_report, live=False)
-    events_ph.markdown(render_events(), unsafe_allow_html=True)
+@st.fragment(run_every=MEDIUM)
+def header_fragment() -> None:
+    snap = current_snapshot()
+    st.markdown(render_header(connection_phase(ctx, snap)), unsafe_allow_html=True)
+
+
+@st.fragment(run_every=MEDIUM)
+def status_fragment() -> None:
+    snap = current_snapshot()
+    phase = connection_phase(ctx, snap)
+    if phase == "stalled" and processor is not None:
+        processor.mark_stream_ended("Video stream lost (camera disconnected or network)")
+    st.markdown(render_status(snap, phase, settings), unsafe_allow_html=True)
+
+
+@st.fragment(run_every=FAST)
+def panels_fragment() -> None:
+    snap = current_snapshot()
+    phase = connection_phase(ctx, snap)
+    live = phase == "live"
+    report = snap.report if snap else None
+    st.markdown(render_metrics(report, live, settings), unsafe_allow_html=True)
+    st.markdown('<div class="sec" style="margin-top:16px">Alerts</div>',
+                unsafe_allow_html=True)
+    st.markdown(render_alerts(snap, phase), unsafe_allow_html=True)
+    st.markdown(render_stats(snap, live), unsafe_allow_html=True)
+    # Hidden marker polled by the browser alarm widget in the sidebar. It is ALWAYS
+    # rendered (only its class changes): adding/removing an element inside this
+    # fragment was found to restart the WebRTC component and drop the video stream.
+    alarm_on = live and settings.sound_enabled and report.assessment.risk == HIGH
+    st.markdown(f'<span class="{ALARM_MARKER_CLASS if alarm_on else "dg-alarm-off"}">'
+                '&#8203;</span>', unsafe_allow_html=True)
+
+
+@st.fragment(run_every=SLOW)
+def events_fragment() -> None:
+    st.markdown(render_events(processor), unsafe_allow_html=True)
+
+
+with header_slot:
+    header_fragment()
+with status_slot:
+    status_fragment()
+with right_slot:
+    panels_fragment()
+with events_slot:
+    events_fragment()

@@ -57,11 +57,15 @@ class DrowsinessAnalyzer:
             min_detection_confidence=settings.min_detection_confidence,
             min_tracking_confidence=settings.min_tracking_confidence,
         )
+        self._clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        self.reset()
+
+    def reset(self) -> None:
+        """Forget all temporal state (new stream), keeping the loaded landmark model."""
         self.eyes = EyeClosureDetector()
         self.yawn = YawnDetector()
         self.head = HeadNodDetector()
         self.assessor = DrowsinessAssessor()
-        self._clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
         self._cal_ear: list[float] = []
         self._cal_pitch: list[float] = []
         self._cal_time = 0.0
@@ -98,9 +102,12 @@ class DrowsinessAnalyzer:
         self._cal_ear.append(eye.ear)
         if head is not None:
             self._cal_pitch.append(head.pitch)
-        if self._cal_time >= settings.calibration_seconds and len(self._cal_ear) >= 10:
+        # Both baselines need real samples; never fall back to an assumed 0 deg pitch
+        # (head pose can be briefly unavailable, e.g. while WebRTC ramps up resolution).
+        if (self._cal_time >= settings.calibration_seconds and len(self._cal_ear) >= 10
+                and len(self._cal_pitch) >= 10):
             self.eyes.baseline = float(np.percentile(self._cal_ear, 60))
-            self.head.baseline = float(np.median(self._cal_pitch)) if self._cal_pitch else 0.0
+            self.head.baseline = float(np.median(self._cal_pitch))
             self.calibrated = True
             events.append(("Calibration",
                            f"Done: open-eye EAR {self.eyes.baseline:.3f}, "
@@ -225,8 +232,13 @@ class DrowsinessAnalyzer:
             col = RISK_COLOR[risk]
             self._corner_box(img, face.bbox, col)
             if settings.show_landmarks:
-                for x, y in pts[::3]:
-                    cv2.circle(img, (int(x), int(y)), 1, (120, 100, 70), -1, cv2.LINE_AA)
+                # One vectorised write instead of ~160 cv2.circle calls (each call
+                # releases/re-acquires the GIL, which is slow next to busy threads).
+                xy = np.rint(pts[::3]).astype(np.int32)
+                for dx in (0, 1):          # 2x2 px dot per landmark
+                    for dy in (0, 1):
+                        img[np.clip(xy[:, 1] + dy, 0, h - 1),
+                            np.clip(xy[:, 0] + dx, 0, w - 1)] = (150, 125, 85)
             eye_col = RED if (report.eye and report.eye.closed) else GREEN
             for contour in (LEFT_EYE_CONTOUR, RIGHT_EYE_CONTOUR):
                 poly = pts[list(contour)].astype(np.int32)

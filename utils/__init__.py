@@ -1,1 +1,1 @@
-"""Camera, alerting and background monitoring utilities."""
+"""WebRTC stream processing, ICE configuration and browser alerting utilities."""
