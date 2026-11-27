@@ -1,0 +1,6 @@
+# Tested with Python 3.12 on Windows 11 (MediaPipe supports Python 3.9 - 3.12)
+streamlit>=1.40,<2
+opencv-python>=4.9
+mediapipe>=0.10.14
+numpy>=1.26
+pygame>=2.5
